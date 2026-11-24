@@ -1,5 +1,4 @@
-import { runWithCliHistoryWriter } from "../config/sessions/cli-history-boundary.js";
-import { prepareCronRootSessionGeneration } from "../config/sessions/session-delivery-generation.js";
+import { acquireCronRootTranscriptLease } from "../config/sessions/transcript-lease.js";
 import { assertAgentRunLifecycleGenerationCurrent } from "../infra/agent-events.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import type { ImageContent } from "../llm/types.js";
@@ -10,7 +9,7 @@ import {
   buildAgentHookContextIdentityFields,
 } from "../plugins/hook-agent-context.js";
 import { getGlobalHookRunner } from "../plugins/hook-runner-global.js";
-import { sleep } from "../utils/sleep.js";
+import { chatRef } from "../sessions/chat-ref.js";
 import {
   hasAcceptedSessionSpawn,
   hasCompletionMessageSessionSpawn,
@@ -18,6 +17,7 @@ import {
 import { bindOperatorModelExecution, readRunOperatorAuthority } from "./admitted-run-context.js";
 import type { CliOutput } from "./cli-output-contracts.js";
 import { runCliBeforeAgentReply } from "./cli-runner/before-agent-reply.js";
+import { isCliBindingFlushed } from "./cli-runner/binding-flush.js";
 import { acceptsCliLiveSession } from "./cli-runner/cli-live-session-registry.js";
 import {
   resolveCliSessionId,
@@ -50,17 +50,16 @@ import {
   attachCliMessagingDeliveryEvidence,
   getCliMessagingDeliveryEvidence,
 } from "./cli-runner/delivery-evidence.js";
-import { resolvePreparedCliChildEnv } from "./cli-runner/execution-env.js";
-import { createCliFailoverError } from "./cli-runner/exit-error.js";
+import { createCliFailoverError, readCliStreamRefusalOutput } from "./cli-runner/exit-error.js";
 import { loadCliPromptImages } from "./cli-runner/helpers.js";
 import { cliBackendLog } from "./cli-runner/log.js";
+import { createCliRunModelRequestGate } from "./cli-runner/model-request-hook.js";
 import type { ClaudeCliRunDiagnosticLifecycle } from "./cli-runner/run-diagnostics.js";
 import { loadCliSessionHistoryMessages } from "./cli-runner/session-history.js";
 import { prepareCliRunTerminalReply } from "./cli-runner/terminal-reply.js";
 import { settlePreparedCliRunWithTrajectory } from "./cli-runner/trajectory.js";
 import { runWithCliTurn } from "./cli-runner/turn-admission.js";
 import type { PreparedCliRunContext, RunCliAgentParams } from "./cli-runner/types.js";
-import { claudeCliSessionTranscriptHasContent } from "./command/attempt-execution.helpers.js";
 import type { EmbeddedAgentRunResult } from "./embedded-agent-runner.js";
 import { resolveSourceReplyDelivery } from "./embedded-agent-runner/delivery-evidence.js";
 import { coerceToFailoverError, recordModelFallbackStop } from "./failover-error.js";
@@ -80,35 +79,16 @@ import {
 
 const log = createSubsystemLogger("agents/cli-runner");
 
-/** Checks whether a Claude CLI session binding has reached its transcript file. */
-export async function isCliBindingFlushed(
-  sessionId: string | undefined,
-  provider: string | undefined,
-  workspaceDir?: string,
-  options?: { skipTranscriptProbe?: boolean; env?: NodeJS.ProcessEnv },
-): Promise<boolean> {
-  if (!provider || !isClaudeCliBackend(provider)) {
-    return true;
+// A turn that ends without a final answer cannot authorize replaying the tool effects it completed.
+function stopFallbackAfterToolEffects(
+  error: unknown,
+  output: Pick<CliOutput, "toolSummary" | "acceptedSessionSpawns">,
+): void {
+  const completedToolEffects =
+    (output.toolSummary?.calls ?? 0) > 0 || hasAcceptedSessionSpawn(output.acceptedSessionSpawns);
+  if (completedToolEffects && error instanceof Error) {
+    recordModelFallbackStop(error);
   }
-  if (!sessionId) {
-    return false;
-  }
-  // Warm-stdin sessions keep continuity in the managed stdio child and do not
-  // write native transcripts. Probing them would always clear a valid binding.
-  if (options?.skipTranscriptProbe) {
-    return true;
-  }
-  for (const delayMs of [0, 50, 150]) {
-    if (delayMs > 0) {
-      await sleep(delayMs);
-    }
-    if (
-      await claudeCliSessionTranscriptHasContent({ sessionId, workspaceDir, env: options?.env })
-    ) {
-      return true;
-    }
-  }
-  return false;
 }
 
 export function runCliAgent(paramsInput: RunCliAgentParams): Promise<EmbeddedAgentRunResult> {
@@ -126,7 +106,7 @@ async function runCliAgentInternal(
   assertAgentRunLifecycleGenerationCurrent(params.lifecycleGeneration!);
   let modelExecution: ReturnType<typeof bindOperatorModelExecution>;
   const generationAbortController = new AbortController();
-  let generation: Awaited<ReturnType<typeof prepareCronRootSessionGeneration>>;
+  let generation: Awaited<ReturnType<typeof acquireCronRootTranscriptLease>>;
   const assertCurrent = () => {
     params.abortSignal?.throwIfAborted();
     params.assertCurrent?.();
@@ -138,10 +118,9 @@ async function runCliAgentInternal(
     const target = params.sessionTarget;
     generation =
       target && !params.sessionManager && !params.isolatedCompletion
-        ? await prepareCronRootSessionGeneration(
+        ? await acquireCronRootTranscriptLease(
+            chatRef({ ...target, sessionKey: params.sessionKey ?? target.sessionKey }),
             {
-              ...target,
-              sessionKey: params.sessionKey ?? target.sessionKey,
               sessionId: params.sessionId,
               lifecycleRevision:
                 params.expectedLifecycleRevision ?? params.sessionEntry?.lifecycleRevision,
@@ -214,9 +193,7 @@ export async function runPreparedCliAgent(
     },
     () =>
       settlePreparedCliRunWithTrajectory(context, diagnosticLifecycle, (complete) =>
-        runWithCliHistoryWriter(context.cliHistoryWriter, () =>
-          runPreparedCliAgentOwned(context, complete, diagnosticLifecycle),
-        ),
+        runPreparedCliAgentOwned(context, complete, diagnosticLifecycle),
       ),
   );
 }
@@ -281,6 +258,15 @@ async function runPreparedCliAgentOwned(
     ...buildAgentHookContextIdentityFields(params),
   } as const;
 
+  context.beforeModelRequest = createCliRunModelRequestGate({
+    hookRunner,
+    hookContext: buildAgentHookContext(hookContext),
+    run: params,
+    model: context.modelId,
+    prompt: promptForHooks,
+    history: () => historyMessages,
+  });
+
   const buildAgentEndMessages = (lastAssistant?: unknown): unknown[] =>
     buildAgentHookConversationMessages({
       historyMessages,
@@ -317,10 +303,13 @@ async function runPreparedCliAgentOwned(
   };
 
   let userTurnHandled = false;
+  let childEnv: NodeJS.ProcessEnv | undefined;
   // A directly stopped first turn rethrows its abort unsettled: no transcript, hooks,
   // or replay. Its flushed native session is the chat's only continuity, so bind
-  // it into the still-empty binding. Superseded, restarted, resumed, and forked
-  // runs keep the abort guards from #147139 and bind nothing here.
+  // it into the still-empty binding. A first turn whose stream was refused as
+  // unparseable is kept the same way so the fallback retry resumes it.
+  // Superseded, restarted, resumed, and forked runs keep the abort guards from
+  // #147139 and bind nothing here.
   const persistStoppedFirstCliSession = async (
     error: unknown,
     output: CliOutput,
@@ -329,15 +318,17 @@ async function runPreparedCliAgentOwned(
     const sessionId = output.sessionId;
     if (
       !params.persistStoppedFirstCliSession ||
-      !output.terminalInterruption ||
+      !(
+        (output.terminalInterruption && isAgentRunDirectAbortReason(error)) ||
+        readCliStreamRefusalOutput(error) === output
+      ) ||
       !sessionId ||
       cliSessionIdToUse ||
       resolveCliSessionId(context.reusableCliSession) ||
       sessionBindingDisabled ||
-      !isAgentRunDirectAbortReason(error) ||
       !isClaudeCliBackend(params.provider) ||
       !(await isCliBindingFlushed(sessionId, params.provider, context.cwd ?? context.workspaceDir, {
-        env: resolvePreparedCliChildEnv(params, context.preparedBackend),
+        env: childEnv,
       }))
     ) {
       return;
@@ -360,6 +351,7 @@ async function runPreparedCliAgentOwned(
   };
 
   const executeCliAttempt = async (cliSessionIdToUse?: string, options?: CliRecoveryOptions) => {
+    childEnv = undefined;
     const timeoutMs = options?.timeoutMs ?? params.timeoutMs;
     const forkCliSessionOnResume =
       options?.forkCliSessionOnResume ?? context.params.forkCliSessionOnResume;
@@ -393,22 +385,27 @@ async function runPreparedCliAgentOwned(
             },
           };
     diagnosticLifecycle?.setPhase("send");
-    const output = await executePreparedCliRun(
-      attemptContext,
-      cliSessionIdToUse,
-      diagnosticLifecycle || promptImages
+    const output = await executePreparedCliRun(attemptContext, cliSessionIdToUse, {
+      promptImages,
+      // Do not reconstruct this after execution releases overlapping skill scopes.
+      onChildEnvResolved: (env) => {
+        childEnv = env;
+      },
+      ...(diagnosticLifecycle
         ? {
-            promptImages,
-            ...(diagnosticLifecycle
-              ? {
-                  onPhase: diagnosticLifecycle.setPhase,
-                  onPromptPrepared: (prompt: string) =>
-                    diagnosticLifecycle.publishCapturedContent({ userPrompt: prompt }),
-                }
-              : {}),
+            onPhase: diagnosticLifecycle.setPhase,
+            onPromptPrepared: (prompt: string) =>
+              diagnosticLifecycle.publishCapturedContent({ userPrompt: prompt }),
           }
-        : undefined,
-    );
+        : {}),
+    }).catch(async (error: unknown) => {
+      const refused = readCliStreamRefusalOutput(error);
+      if (refused) {
+        stopFallbackAfterToolEffects(error, refused);
+        await persistStoppedFirstCliSession(error, refused, cliSessionIdToUse);
+      }
+      throw error;
+    });
     try {
       params.assertCurrent?.();
     } catch (error) {
@@ -459,13 +456,7 @@ async function runPreparedCliAgentOwned(
         "empty_response",
         cliFailoverContext,
       );
-      if (
-        (output.toolSummary?.calls ?? 0) > 0 ||
-        hasAcceptedSessionSpawn(output.acceptedSessionSpawns)
-      ) {
-        // Missing a final answer cannot authorize replaying completed tool effects.
-        recordModelFallbackStop(error);
-      }
+      stopFallbackAfterToolEffects(error, output);
       throw attachCliMessagingDeliveryEvidence(error, output);
     }
     const assistantTexts = assistantText ? [assistantText] : [];
@@ -518,7 +509,9 @@ async function runPreparedCliAgentOwned(
       }
     }
     ({ executePreparedCliRun } = await import("./cli-runner/execute.runtime.js"));
-    historyMessages = needsHookHistory ? await loadCliSessionHistoryMessages(params) : [];
+    if (needsHookHistory || context.beforeModelRequest) {
+      historyMessages = await loadCliSessionHistoryMessages(params);
+    }
     if (turnSideEffectsDisabled) {
       const reusableCliSessionId = isolatedCompletion
         ? undefined
@@ -567,7 +560,7 @@ async function runPreparedCliAgentOwned(
               context.cwd ?? context.workspaceDir,
               {
                 skipTranscriptProbe: acceptsCliLiveSession(context),
-                env: resolvePreparedCliChildEnv(params, context.preparedBackend),
+                env: childEnv,
               },
             );
         // Claude saves each narration and the final answer as its own native row. Keep only the
@@ -598,7 +591,9 @@ async function runPreparedCliAgentOwned(
           // Dispatch owns source-reply transcript mirrors and their idempotency keys.
           // Persisting them here would duplicate the same visible assistant reply.
           text: sourceReplyWasDelivered ? "" : (nativeFinal?.text ?? output.text),
-          ...(nativeFinal ? { nativeIdentity: nativeFinal.identity } : {}),
+          ...(nativeFinal
+            ? { nativeIdentity: nativeFinal.identity, interimReplies: output.interimNativeReplies }
+            : {}),
           modelId: context.modelId,
           usage: pricedUsage.usage,
           stopReason: resolveCliAssistantStopReason(output),

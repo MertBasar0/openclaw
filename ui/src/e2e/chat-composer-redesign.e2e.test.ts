@@ -61,7 +61,7 @@ suite.define(() => {
           await polledCount(page.locator(".agent-chat__composer-status-band")).toBe(0);
           if (message) {
             await polledText(setupBanner).toContain(message);
-            const setupAction = setupBanner.getByRole("button", { name: "Set up a model" });
+            const setupAction = setupBanner.getByRole("button", { name: "Open Models" });
             await polledVisible(setupAction).toBe(true);
             expect(await gateway.getRequests("chat.send")).toHaveLength(0);
           } else {
@@ -85,7 +85,7 @@ suite.define(() => {
             await page
               .locator('[data-chat-model-auth-state] [data-chat-model-setup="true"]')
               .click();
-            await page.waitForURL("**/settings/model-providers?connect=1");
+            await page.waitForURL("**/settings/model-providers?provider=openai&connect=1");
           } else {
             expect(await option.isDisabled()).toBe(true);
             expect(await page.locator(".chat-controls__model-menu").textContent()).not.toContain(
@@ -142,7 +142,7 @@ suite.define(() => {
     });
   });
 
-  it("keeps the loading model picker beside the microphone", async () => {
+  it("keeps the model picker beside the microphone while the catalog is pending", async () => {
     await suite.withPage({ viewport: { width: 1280, height: 900 } }, async ({ page }) => {
       const gateway = await installMockGateway(page, {
         subscriptionInitialHistory: false,
@@ -154,7 +154,7 @@ suite.define(() => {
       const composer = page.locator(".agent-chat__input");
       const model = composer.locator('[data-chat-model-select="true"]');
       const voice = page.getByRole("button", { name: "Start voice input" });
-      await polledAttribute(model, "aria-busy").toBe("true");
+      await polledAttribute(model, "aria-busy").toBe("false");
       await polledVisible(voice).toBe(true);
 
       const measureGap = async () => {

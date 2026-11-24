@@ -68,10 +68,10 @@ describe("chat account selection", () => {
             modelAuthStatusResult,
             owner: state,
             client: state.client,
+            ownsScope: () => current,
             selection: state.chatAccountSelection,
             model: "openai/gpt-5.5",
             disabled: false,
-            ownsSelection: () => current,
             onSelect,
             onManage,
           }),
@@ -105,6 +105,24 @@ describe("chat account selection", () => {
       },
     };
   }
+
+  it("labels automatic selection concisely without changing its account choices", async () => {
+    const request = vi.fn().mockResolvedValue({ profileId: "owner", links: [], accounts: [] });
+    const view = mountAccountControl(request, {
+      kind: "automatic",
+      label: "Automatic account selection",
+    });
+    expect(
+      view.container.querySelector(".chat-controls__account-trigger")?.textContent?.trim(),
+    ).toBe("Account: Auto");
+    view.open();
+    await vi.waitFor(() => expect(request).toHaveBeenCalledWith("users.listModelAccounts", {}));
+    expect(
+      view.container.querySelector('[data-chat-account-option="current"]')?.textContent?.trim(),
+    ).toBe("Automatic");
+    view.select("manage");
+    expect(view.onManage).toHaveBeenCalledOnce();
+  });
 
   it("keeps the current chat choice separate from a saved default for new chats", async () => {
     const request = vi.fn().mockResolvedValue({
@@ -175,7 +193,7 @@ describe("chat account selection", () => {
     expect(view.onManage).toHaveBeenCalledOnce();
   });
 
-  it("retries a failed inventory when the section is reopened", async () => {
+  it("retries a failed inventory explicitly after reopening the section", async () => {
     const request = vi
       .fn()
       .mockRejectedValueOnce(new Error("inventory offline"))
@@ -206,6 +224,12 @@ describe("chat account selection", () => {
     );
     view.open();
     view.open();
+    expect(request).toHaveBeenCalledOnce();
+    const retry = Array.from(view.container.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Retry",
+    );
+    expect(retry).toBeDefined();
+    retry!.click();
     await vi.waitFor(() => expect(view.container.textContent).toContain("Work workspace"));
     expect(view.container.querySelector('[role="alert"]')).toBeNull();
     expect(request).toHaveBeenCalledTimes(2);
@@ -350,14 +374,16 @@ describe("chat pane composer controls", () => {
     await waitForSolid(() =>
       expect(container.querySelector(".chat-controls__model-menu")).not.toBeNull(),
     );
-    expect(container.querySelector(".chat-controls__locked-model-value")?.textContent).toBe(
-      "GPT-5.6 Sol",
+    await waitForSolid(() =>
+      expect(container.querySelector(".chat-controls__locked-model-value")?.textContent).toBe(
+        "GPT-5.6 Sol",
+      ),
     );
     expect(container.querySelectorAll("[data-chat-model-option]")).toHaveLength(0);
   });
 
   it.each([
-    { label: "empty", cached: false, connected: true, error: null, message: "No models available" },
+    { label: "empty", cached: false, connected: true, error: null, message: "Set up a model" },
     {
       label: "offline",
       cached: true,
@@ -411,18 +437,27 @@ describe("chat pane composer controls", () => {
       mountSolid(() => createComponent(ChatPaneModelControl, controls.composerControls), {
         container,
       });
-      await waitForSolid(() =>
-        expect(container.querySelector(".chat-controls__model-menu")).not.toBeNull(),
-      );
+      if (error) {
+        await waitForSolid(() =>
+          expect(
+            container.querySelector(".chat-controls__model-catalog-state")?.textContent,
+          ).toContain(message),
+        );
+        expect(
+          container.querySelector('[data-chat-model-select="true"]')?.getAttribute("aria-disabled"),
+        ).toBe(String(!connected));
+      } else {
+        await waitForSolid(() =>
+          expect(container.querySelector("button[data-chat-model-setup]")?.textContent).toBe(
+            message,
+          ),
+        );
+        expect(container.querySelector(".chat-controls__model-picker")).toBeNull();
+      }
 
       expect(container.querySelectorAll(".chat-composer-model-control")).toHaveLength(1);
       expect(container.querySelector('[data-chat-provider-usage="true"]')).toBeNull();
       expect(container.querySelector('[data-chat-permission-select="true"]')).toBeNull();
-      const catalogMessage = container.querySelector(".chat-controls__model-catalog-state");
-      expect(catalogMessage?.textContent).toContain(message);
-      expect(
-        container.querySelector('[data-chat-model-select="true"]')?.getAttribute("aria-disabled"),
-      ).toBe(String(!connected));
       expect(container.querySelectorAll("[data-chat-model-option]")).toHaveLength(cached ? 1 : 0);
       const permissionContainer = document.createElement("div");
       mountSolid(() => createComponent(ChatPermissionPicker, controls.permissionPicker), {

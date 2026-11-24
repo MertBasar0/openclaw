@@ -13,13 +13,14 @@ import {
 } from "../agent-bundle-mcp-manager.test-support.js";
 import { SESSION_MCP_RUNTIME_MANAGER_KEY } from "../agent-bundle-mcp-runtime-shared.js";
 import { transformCliResultText } from "../cli-output-results.js";
-import { isCliBindingFlushed, runCliAgent } from "../cli-runner.js";
+import { runCliAgent } from "../cli-runner.js";
 import { buildPreparedCliRunContext } from "../cli-runner.test-helpers.js";
 import { applyCliSessionBindingResult, getCliSessionBinding } from "../cli-session.js";
 import * as cliTranscript from "../command/attempt-execution.helpers.js";
 import { resolveDiagnosticModelResponse } from "../diagnostic-model-response.js";
 import { classifyEmbeddedAgentRunResultForModelFallback } from "../embedded-agent-runner/result-fallback-classifier.js";
 import { hasModelFallbackStop, resolveModelFallbackError } from "../failover-error.js";
+import { isCliBindingFlushed } from "./binding-flush.js";
 import {
   buildBlockedCliRunResult,
   buildCliDeliveredFailure,
