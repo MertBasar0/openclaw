@@ -1,7 +1,6 @@
 name: PR 201741 macOS evidence
 on:
-  push:
-    branches: [proof/pr201741-native]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
