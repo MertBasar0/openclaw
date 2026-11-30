@@ -1,0 +1,44 @@
+name: PR 201741 macOS evidence
+on:
+  push:
+    branches: [proof/pr201741-native]
+permissions:
+  contents: read
+jobs:
+  swift:
+    runs-on: macos-26
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [base, head]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.19.0
+      - name: Verify the pinned native regression
+        run: bash native-proof.sh ${{ matrix.lane }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Swift-${{ matrix.lane }}
+          path: receipts/
+          retention-days: 30
+  desktop:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check window capture on the disposable worker
+        run: bash desktop-probe.sh
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: Desktop-capability-only
+          path: probe.png
+          retention-days: 3
