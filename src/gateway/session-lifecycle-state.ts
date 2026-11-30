@@ -32,8 +32,9 @@ type GatewaySessionLifecycleEventParams = {
   sessionKey: string;
   agentId?: string;
   clientRunId?: string;
-  event: LifecycleEventLike;
+  event: LifecycleEventLike & { preserveSessionActivity?: true };
   assertCommitAllowed?: () => void;
+  onFailureNoticeRecorded?: () => void;
   expectedWriter?: {
     allowUnstartedFailure?: true;
     requireYielded?: true;
@@ -198,6 +199,7 @@ async function persistPreparedGatewaySessionLifecycleEvent(
       },
     },
     {
+      preserveActivity: params.event.preserveSessionActivity,
       skipMaintenance: true,
       takeCacheOwnership: true,
       requireWriteSuccess: true,
@@ -237,6 +239,7 @@ async function persistPreparedGatewaySessionLifecycleEvent(
       suppressErrorNotice,
       notice,
       desktopNotice,
+      summaryAsTitle,
       errorObservation,
     } = failedRun;
     // Only accepted errors pay for branch navigation; assistant detection and
@@ -256,6 +259,7 @@ async function persistPreparedGatewaySessionLifecycleEvent(
       suppressErrorNotice,
       notice,
       desktopNotice,
+      summaryAsTitle,
       errorObservation,
       assertCommitAllowed: params.assertCommitAllowed,
     };
@@ -268,5 +272,6 @@ async function persistPreparedGatewaySessionLifecycleEvent(
       },
       () => recordGatewaySessionRunFailure(receipt),
     );
+    params.onFailureNoticeRecorded?.();
   }
 }
