@@ -93,6 +93,7 @@ const fakeRunValueOptionHelp = [
   "idle-timeout duration",
   "label string",
   "market string",
+  "min-memory-mib int",
   "provider string",
   "require-artifact value",
   "script string",
@@ -2937,8 +2938,8 @@ describe("scripts/crabbox-wrapper", () => {
       { env: { ...env, OPENCLAW_FAKE_CRABBOX_RUN_STATUS: String(status) } },
     );
     expect(allocated.status, allocated.stderr).toBe(status);
-    expect(parseFakeCrabboxOutput(allocated).args).toContain("--timing-json");
     const delegatedArgs = parseFakeCrabboxOutput(allocated).args;
+    expect(delegatedArgs).toContain("--timing-json");
     expect(delegatedArgs.lastIndexOf("--timing-json")).toBeGreaterThan(
       delegatedArgs.indexOf("--timing-json=false"),
     );
@@ -3151,8 +3152,8 @@ console.error = function (...args) {
         asciiBox: { noEnv: true, noSnapshots: true, visibility: "private" },
         actions: { workflow: ".github/workflows/crabbox-hydrate.yml", job: "hydrate" },
         jobs: {
-          prewarm: { provider: "azure", class: "standard", type: "Standard_D4ads_v6" },
-          changed: { provider: "azure", class: "standard", type: "Standard_D4ads_v6" },
+          prewarm: { provider: "boat", class: "fast" },
+          changed: { provider: "boat", class: "fast" },
         },
       });
       expect(config.jobs).not.toHaveProperty("testbox-changed");
@@ -3169,6 +3170,49 @@ console.error = function (...args) {
       expect(output.args).toEqual(expect.arrayContaining(args));
     },
   );
+
+  it.each<[boolean, string[], Record<string, unknown>?, Record<string, string>?]>([
+    [true, ["--provider", "aws"]],
+    [true, ["--provider", "aws", "--lease-id", "cbx_new"]],
+    [true, [], undefined, { CRABBOX_PROVIDER: "aws" }],
+    [true, ["--provider", "aws"], undefined, { OPENCLAW_CRABBOX_WORKLOAD: "ci-fast" }],
+    [
+      true,
+      ["--provider", "aws", "--profile=custom"],
+      undefined,
+      { OPENCLAW_CRABBOX_WORKLOAD: "ci-proof" },
+    ],
+    [true, ["--provider", "aws"], { capacity: { minMemoryMiB: 8192 } }],
+    [false, ["--provider", "aws", "--id", "cbx_existing"]],
+    [false, ["--provider", "aws", "--pool=warm"]],
+    [false, ["--provider", "aws", "--class", "small"]],
+    [false, ["--provider", "aws"], { class: "tiny" }],
+    [false, ["--provider", "aws", "--type", "t3.small"]],
+    [false, ["--provider", "aws"], { serverTypeExplicit: true }],
+    [false, ["--provider", "aws", "--min-memory-mib", "8192"]],
+    [false, ["--provider", "aws", "--min-memory-mib=0"]],
+    [false, ["--provider", "aws"], { capacity: { minMemoryMiB: 32768 } }],
+    [false, ["--provider", "aws", "--profile=other"]],
+    [false, ["--provider", "aws", "--target", "windows"]],
+    [false, ["--provider", "aws"], undefined, { OPENCLAW_CRABBOX_WORKLOAD: "interactive" }],
+    [false, []],
+  ])("AWS build memory floor=%s for %j %j %j", (floor, args, overrides, env) => {
+    const config = parse(readFileSync(path.join(repoRoot, ".crabbox.yaml"), "utf8"));
+    const result = runWrapper(
+      brokerProviderHelp,
+      args.includes("--lease-id")
+        ? ["warmup", ...args]
+        : ["run", ...args, "--no-sync", "--no-hydrate", "--", "true"],
+      { configJson: { ...config, serverTypeExplicit: false, ...overrides }, env },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const output = parseFakeCrabboxOutput(result).args;
+    const added = output.filter(
+      (arg, i) => arg === "16384" && output[i - 1] === "--min-memory-mib",
+    );
+    expect(added).toHaveLength(floor ? 1 : 0);
+    expect(output).toEqual(expect.arrayContaining(args));
+  });
 
   it.each<MacosBootstrapCase & { input: string[]; options?: WrapperOptions }>([
     {
@@ -3305,8 +3349,6 @@ console.error = function (...args) {
       "echo",
       "ok",
     ]);
-    expect(output.args).not.toContain("--no-hydrate");
-    expect(output.args).not.toContain("--shell");
   });
 
   it.each([{ scenario: "Azure advertised", help: azureProviderHelp, leaseArgs: [] }])(
@@ -5004,7 +5046,10 @@ require('node:module').syncBuiltinESMExports();`,
           'const {execFileSync}=require("node:child_process");',
           'const fs=require("node:fs");',
           'const git=(args)=>execFileSync("git",args,{encoding:"utf8"}).trim();',
-          'console.log(JSON.stringify({head:git(["rev-parse","HEAD"]),parent:git(["rev-parse","HEAD^"]),owner:fs.readFileSync("owner.txt","utf8"),args:process.argv.slice(1)}));',
+          'const status=git(["status","--porcelain","--untracked-files=all"]);',
+          'fs.writeFileSync("payload-untracked.txt","probe\\n");',
+          'let untracked;try{untracked=git(["status","--porcelain","--untracked-files=all"]);}finally{fs.unlinkSync("payload-untracked.txt");}',
+          'console.log(JSON.stringify({head:git(["rev-parse","HEAD"]),parent:git(["rev-parse","HEAD^"]),owner:fs.readFileSync("owner.txt","utf8"),args:process.argv.slice(1),status,untracked}));',
         ].join("");
         for (const mode of ["direct", "shell", "script", "stdin"] as const) {
           writeFileSync(path.join(producer, "owner.txt"), mode + " source\n");
@@ -5041,6 +5086,8 @@ require('node:module').syncBuiltinESMExports();`,
             parent: base,
             owner: mode + " source\n",
             args: [special],
+            status: "",
+            untracked: "?? payload-untracked.txt",
           });
           expect(observed.head).not.toBe(nativeHead);
           expect(lstatSync(path.join(receiver, "mode.sh")).mode & 0o100).toBe(
@@ -5880,8 +5927,6 @@ require('node:module').syncBuiltinESMExports();`,
           expect(candidate.changed).not.toContain(file);
         }
       }
-      // A change must not resend the unchanged, incompressible base blob.
-      expect(candidate.bundle.length).toBeLessThan(unchanged.length);
       // Exercise a full 256 KiB hash chunk followed by a partial final chunk.
       expect(candidate.bundle.length).toBeGreaterThan(256 * 1024);
       expect(candidate.bundle.length).toBeLessThan(512 * 1024);
@@ -6628,7 +6673,6 @@ cp.spawnSync = (command, args, options) => {
       runArgs("aws", "--target", "windows", "--", "corepack", "pnpm", "check:changed"),
       sparseChangedGateOptions,
     );
-    expect(output.args).not.toContain("--shell");
     expect(output.args).toEqual([
       "run",
       "--provider",

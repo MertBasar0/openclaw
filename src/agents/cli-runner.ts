@@ -16,6 +16,7 @@ import {
 } from "./accepted-session-spawn.js";
 import { bindOperatorModelExecution, readRunOperatorAuthority } from "./admitted-run-context.js";
 import type { CliOutput } from "./cli-output-contracts.js";
+import { resolveCliAssistantRows } from "./cli-runner/assistant-identity.js";
 import { runCliBeforeAgentReply } from "./cli-runner/before-agent-reply.js";
 import { isCliBindingFlushed } from "./cli-runner/binding-flush.js";
 import { acceptsCliLiveSession } from "./cli-runner/cli-live-session-registry.js";
@@ -43,7 +44,6 @@ import {
   persistApprovedCliUserTurnTranscript,
   persistCliAssistantTranscript,
   persistCliRunBlock,
-  resolveCliAssistantRows,
   resolveCliAssistantStopReason,
   runCliAgentEndHook,
 } from "./cli-runner/cli-run-transcript.js";
@@ -393,7 +393,7 @@ async function runPreparedCliAgentOwned(
     const nativeReplies = collectCliNativeReplies(params, context.modelId);
     const output = await executePreparedCliRun(attemptContext, cliSessionIdToUse, {
       promptImages,
-      ...(turnSideEffectsDisabled ? {} : { onNativeReply: nativeReplies.add }),
+      ...(turnSideEffectsDisabled ? {} : nativeReplies.callbacks),
       // Do not reconstruct this after execution releases overlapping skill scopes.
       onChildEnvResolved: (env) => {
         childEnv = env;
@@ -601,7 +601,9 @@ async function runPreparedCliAgentOwned(
             ...resultContext.preparedContextAgentMeta,
             ...(pricedUsage.costUsd !== undefined ? { costUsd: pricedUsage.costUsd } : {}),
           },
-          output,
+          output: assistantTranscript.committedCheckpointId
+            ? { ...output, resumeCheckpointId: assistantTranscript.committedCheckpointId }
+            : output,
           preparedReply,
           effectiveCliSessionId,
           bindingFlushOk,
