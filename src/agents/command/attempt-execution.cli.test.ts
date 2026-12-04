@@ -60,8 +60,10 @@ import { FailoverError } from "../failover-error.js";
 import { GENERIC_EXTERNAL_RUN_FAILURE_TEXT } from "../failover/user-copy.js";
 import { LiveSessionModelSwitchError } from "../live-model-switch-error.js";
 import { resetGeneratedMediaTaskActivityForTests } from "../media-generation-activity.test-support.js";
+import { prepareCandidateModelProfile } from "../model-profile-selection.js";
 import { buildConfiguredModelCatalog } from "../model-selection-shared.js";
 import { installSessionPlacementAdmissionProvider } from "../session-placement-admission.js";
+import { resolveEffectiveAgentRuntime } from "../thinking-runtime.js";
 import {
   createSubagentAnnounceConfig,
   createCompletionHandoff,
@@ -105,7 +107,6 @@ const runAgentAttempt = (params: RunAgentAttemptOverrides) => {
 const runCliAgentMock = vi.hoisted(() => vi.fn());
 const runEmbeddedAgentMock = vi.hoisted(() => vi.fn());
 const executePreparedCliRunMock = vi.hoisted(() => vi.fn());
-const hasClaudeSessionMock = vi.hoisted(() => vi.fn(() => false));
 vi.mock("../cli-runner.js", () => ({
   runCliAgent: runCliAgentMock,
 }));
@@ -115,9 +116,9 @@ vi.mock("../cli-runner/execute.runtime.js", async (importOriginal) => ({
   executePreparedCliRun: executePreparedCliRunMock,
 }));
 
-vi.mock("../cli-runner/cli-live-session-registry.js", () => ({
+vi.mock("../cli-runner/cli-live-session-registry.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../cli-runner/cli-live-session-registry.js")>()),
   getCliLiveSessionGeneration: vi.fn(() => undefined),
-  hasCliLiveSession: hasClaudeSessionMock,
 }));
 
 vi.mock("../model-selection.js", async () => ({
@@ -298,8 +299,6 @@ describe("CLI attempt execution", () => {
     runEmbeddedAgentMock.mockReset();
     executePreparedCliRunMock.mockReset();
     resetGeneratedMediaTaskActivityForTests();
-    hasClaudeSessionMock.mockReset();
-    hasClaudeSessionMock.mockReturnValue(false);
     cliBackendsTesting.setDepsForTest({
       resolvePluginSetupCliBackend: () => undefined,
       resolvePluginSetupRegistry: () => ({ cliBackends: [] }) as never,
@@ -488,7 +487,6 @@ describe("CLI attempt execution", () => {
         lifecycleRevision: "admitted-revision",
       };
       const { runCli } = await createCliSession(sessionKey, sessionEntry);
-      hasClaudeSessionMock.mockReturnValue(true);
       runCliAgentMock.mockResolvedValueOnce(makeCliResult("completion delivered"));
       const admittedEntry: SessionEntry = {
         ...sessionEntry,
@@ -650,6 +648,18 @@ describe("CLI attempt execution", () => {
             thinkingCatalog: [],
             immutableThinkLevel: "off",
             effectiveTurnThinkLevel: "off",
+            preparedModelProfile: prepareCandidateModelProfile({
+              provider: "claude-cli",
+              modelId: "sonnet",
+              runtime: resolveEffectiveAgentRuntime({
+                cfg,
+                provider: "claude-cli",
+                modelId: "sonnet",
+                agentId: prepared.sessionAgentId,
+                sessionKey: params.sessionKey,
+                sessionEntry: params.sessionEntry,
+              }),
+            }),
             sessionFile: path.join(tmpDir, "session.jsonl"),
           };
     const selectedPrepared = {
@@ -1163,7 +1173,6 @@ describe("CLI attempt execution", () => {
     const { sessionStore, runCli } = await createBoundSession(sessionKey, cliSessionId, {
       transcript: false,
     });
-    hasClaudeSessionMock.mockReturnValue(true);
     const abortError = Object.assign(new Error("aborted after media admission"), {
       name: "AbortError",
     });
@@ -1388,7 +1397,6 @@ describe("CLI attempt execution", () => {
     await fs.mkdir(projectsDir, { recursive: true });
     const sessionEntry = makeClaudeCliSessionEntry("openclaw-sid", cliSessionId);
     const { sessionStore, runCli } = await createCliSession(sessionKey, sessionEntry);
-    hasClaudeSessionMock.mockReturnValue(true);
     runCliAgentMock.mockResolvedValueOnce(makeCliResult("ok", cliSessionId));
 
     await runCli();
@@ -2245,5 +2253,3 @@ describe("CLI attempt execution", () => {
     },
   );
 });
-
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

@@ -68,11 +68,6 @@ function buildCliLiveSessionKey(context: PreparedCliRunContext): string {
   });
 }
 
-/** Returns whether this owner still has an in-process plugin-owned session. */
-export function hasCliLiveSession(owner: CliLiveSessionOwner): boolean {
-  return getCliLiveSessionGeneration(owner) !== undefined;
-}
-
 /** Returns the opaque generation of this owner's registered execution session. */
 export function getCliLiveSessionGeneration(owner: CliLiveSessionOwner): string | undefined {
   return liveSessions.get(buildCliLiveRegistryKey(owner))?.handle.generation;

@@ -57,7 +57,7 @@ import {
   readCliStreamRefusalOutput,
   resolveCliRunError,
 } from "./cli-runner/exit-error.js";
-import { loadCliPromptImages } from "./cli-runner/helpers.js";
+import { loadCliPromptImages, selectCliForkImages } from "./cli-runner/helpers.js";
 import { cliBackendLog } from "./cli-runner/log.js";
 import { createCliRunModelRequestGate } from "./cli-runner/model-request-hook.js";
 import type { ClaudeCliRunDiagnosticLifecycle } from "./cli-runner/run-diagnostics.js";
@@ -175,7 +175,7 @@ async function runCliAgentInternal(
       userPrompt: context.params.prompt,
     });
     // Settlement owns post-commit tolerance: an authority loss after the final
-    // reply commits records a warning and stays successful (#170757); authority
+    // reply commits records a warning and stays successful; authority
     // checks live at the protected effect boundaries in the run params instead.
     return await runPreparedCliAgent(context, diagnosticLifecycle);
   } finally {
@@ -235,6 +235,7 @@ async function runPreparedCliAgentOwned(
   const needsHookHistory = hasLlmInputHooks || hasAgentEndHooks || hasBeforeAgentRunHooks;
   let historyMessages: unknown[] = [];
   let promptImages: ImageContent[] | undefined;
+  let forkImages: ImageContent[] | undefined;
   const promptForHooks = context.promptForHooks ?? params.prompt;
   const contextWindowFields = () => ({
     ...(context.contextWindowInfo?.tokens
@@ -312,8 +313,8 @@ async function runPreparedCliAgentOwned(
   // or replay. Its flushed native session is the chat's only continuity, so bind
   // it into the still-empty binding. A first turn whose stream was refused as
   // unparseable is kept the same way so the fallback retry resumes it.
-  // Superseded, restarted, resumed, and forked runs keep the abort guards from
-  // #147139 and bind nothing here.
+  // Superseded, restarted, resumed, and forked runs keep their abort guards
+  // and bind nothing here.
   const persistStoppedFirstCliSession = async (
     error: unknown,
     output: CliOutput,
@@ -393,6 +394,7 @@ async function runPreparedCliAgentOwned(
     const nativeReplies = collectCliNativeReplies(params, context.modelId);
     const output = await executePreparedCliRun(attemptContext, cliSessionIdToUse, {
       promptImages,
+      forkImages,
       ...(turnSideEffectsDisabled ? {} : nativeReplies.callbacks),
       // Do not reconstruct this after execution releases overlapping skill scopes.
       onChildEnvResolved: (env) => {
@@ -657,7 +659,10 @@ async function runPreparedCliAgentOwned(
       });
     };
 
-    if (hasBeforeAgentRunHooks && context.executionTarget.kind !== "node") {
+    if (
+      (hasBeforeAgentRunHooks || context.forkImages?.length) &&
+      context.executionTarget.kind !== "node"
+    ) {
       promptImages = await loadCliPromptImages({
         prompt: params.prompt,
         imagePrompt: params.imagePrompt,
@@ -671,12 +676,16 @@ async function runPreparedCliAgentOwned(
       });
       params.abortSignal?.throwIfAborted();
       params.assertCurrent?.();
+      if (context.forkImages?.length) {
+        forkImages = selectCliForkImages(params.prompt, promptImages, context.forkImages);
+      }
     }
+    const gateImages = forkImages?.length ? [...forkImages, ...(promptImages ?? [])] : promptImages;
     const block = await runBeforeAgentRunGate(
       hookRunner,
       {
         prompt: promptForHooks,
-        images: promptImages ?? [],
+        images: gateImages ?? [],
         systemPrompt: context.systemPrompt,
         messages: buildAgentHookConversationMessages({ historyMessages, currentTurnMessages: [] }),
         channelId: hookContext.channelId,
@@ -700,7 +709,7 @@ async function runPreparedCliAgentOwned(
         systemPrompt: context.systemPrompt,
         prompt: promptForHooks,
         historyMessages,
-        imagesCount: (promptImages ?? params.images)?.length ?? 0,
+        imagesCount: (gateImages ?? params.images)?.length ?? 0,
       },
       ctx: hookContext,
       hookRunner,
