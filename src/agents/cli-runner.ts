@@ -16,9 +16,11 @@ import {
 } from "./accepted-session-spawn.js";
 import { bindOperatorModelExecution, readRunOperatorAuthority } from "./admitted-run-context.js";
 import type { CliOutput } from "./cli-output-contracts.js";
+import { isClaudeForegroundAgentToolName } from "./cli-output-records.js";
 import { resolveCliAssistantRows } from "./cli-runner/assistant-identity.js";
 import { runCliBeforeAgentReply } from "./cli-runner/before-agent-reply.js";
 import { isCliBindingFlushed } from "./cli-runner/binding-flush.js";
+import { readClaudeChildUsage } from "./cli-runner/claude-child-usage.js";
 import { acceptsCliLiveSession } from "./cli-runner/cli-live-session-registry.js";
 import {
   resolveCliSessionId,
@@ -52,6 +54,7 @@ import {
   attachCliMessagingDeliveryEvidence,
   getCliMessagingDeliveryEvidence,
 } from "./cli-runner/delivery-evidence.js";
+import { resolveCliChildEnv } from "./cli-runner/execution-env.js";
 import {
   createCliFailoverError,
   readCliStreamRefusalOutput,
@@ -577,7 +580,29 @@ async function runPreparedCliAgentOwned(
                 env: childEnv,
               },
             );
+        let childUsage: Awaited<ReturnType<typeof readClaudeChildUsage>> | undefined;
+        if (
+          output.childRuns?.runs.length &&
+          context.executionTarget.kind === "plugin" &&
+          context.backendResolved.pluginId === "anthropic" &&
+          context.backendResolved.id === "claude-cli"
+        ) {
+          const { env } = resolveCliChildEnv(context.preparedBackend);
+          childUsage = await readClaudeChildUsage(output.childRuns, {
+            workspaceDir: context.cwd ?? context.workspaceDir,
+            homeDir: env.HOME,
+            configDir: env.CLAUDE_CONFIG_DIR,
+          });
+        } else if (
+          context.backendResolved.id === "claude-cli" &&
+          output.toolSummary?.tools.some(isClaudeForegroundAgentToolName)
+        ) {
+          // A raw/node receipt cannot authorize a local read. A reported Agent call still
+          // means the parent-only amount need not be the whole turn.
+          childUsage = { calls: [], incomplete: true };
+        }
         const pricedUsage = await buildCliAssistantTranscriptUsage({
+          childUsage,
           runParams: params,
           modelId: context.modelId,
           agentDir: context.agentDir,
@@ -615,6 +640,10 @@ async function runPreparedCliAgentOwned(
           usedHistoryPrompt,
           userTurnHandled,
         });
+        if (childUsage && runResult.meta.agentMeta) {
+          const { totalTokens, ...buckets } = pricedUsage.usage;
+          runResult.meta.agentMeta.diagnosticUsage = { ...buckets, total: totalTokens };
+        }
         if (!terminalInterruption && !output.yielded && assistantTranscript.idempotencyKey) {
           completed = runResult;
           complete(runResult);

@@ -38,6 +38,7 @@ import {
   restartCliLiveSession,
 } from "./cli-live-session-registry.js";
 import { resolveCliSessionId } from "./cli-run-recovery.js";
+import { cliMcpCatalogDigest } from "./completion-mcp-startup.js";
 import { createCliEventHandlers } from "./execute-events.js";
 import { NODE_CLAUDE_FORWARD_ENV_KEYS, resolveNodeClaudeAuthEnv } from "./execute-logging.js";
 import { stripGatewayLocalClaudeArgs } from "./execute-node-claude.js";
@@ -115,6 +116,16 @@ export async function executePreparedCliRun(
   const useResume = Boolean(
     cliSessionIdToUse && resolvedSessionId && backend.resumeArgs && backend.resumeArgs.length > 0,
   );
+  if (
+    params.cliMcpStartup &&
+    (!useResume ||
+      params.forkCliSessionOnResume ||
+      executionTarget.kind !== "process" ||
+      cliMcpCatalogDigest(resolvedSessionId, context.systemPromptReport) !==
+        params.cliMcpStartup.digest)
+  ) {
+    throw new Error("Cannot resume the CLI requester in its original native session");
+  }
   const resendSystemPromptForSoftResume = context.reusableCliSession.mode === "reuse-with-drift";
   const systemPromptArg = resolveSystemPromptUsage({
     backend,
@@ -209,7 +220,7 @@ export async function executePreparedCliRun(
     ? params.userTurnTranscriptRecorder?.getAdmissionReceipt()?.entryId
     : undefined;
   // A text-only opener can still receive an image steer before its first checkpoint.
-  let freshImages: LiveCliForkRequester["freshImages"] =
+  let sentImages: LiveCliForkRequester["sentImages"] =
     preparedFresh && usePluginOwnedExecution && isClaudeCliBackendId(context.backendResolved.id)
       ? []
       : undefined;
@@ -225,9 +236,7 @@ export async function executePreparedCliRun(
     }
     if (inherited.length) {
       promptContext.forkInputImages = [...inherited, ...current];
-      if (preparedFresh && context.freshImageSources) {
-        freshImages = inherited.flatMap((image) => context.freshImageSources?.get(image) ?? []);
-      }
+      sentImages = inherited.flatMap((image) => context.forkImageSources?.get(image) ?? []);
     }
   }
   const skipFileImages = nodePlacement || promptContext?.forkInputImages;
@@ -691,10 +700,10 @@ export async function executePreparedCliRun(
                 // A request hook can remove or replace the prepared handoff.
                 userEntryIds: sentForkHandoff ? context.forkReplay.userEntryIds : new Set(),
               };
-              openingCliForks.set(run, { opening: openingFork });
             }
-          } else if (freshImages) {
-            openingCliForks.set(run, { freshImages });
+          }
+          if (openingFork || sentImages) {
+            openingCliForks.set(run, { opening: openingFork, sentImages });
           }
           return await executeAttempt();
         };
@@ -727,7 +736,7 @@ export async function executePreparedCliRun(
     }
     throw failure;
   } finally {
-    if (openingFork || freshImages) {
+    if (openingFork || sentImages) {
       openingCliForks.delete(run);
     }
     try {
