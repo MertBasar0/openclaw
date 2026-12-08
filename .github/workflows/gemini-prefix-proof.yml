@@ -2,9 +2,11 @@ name: Gemini prefix proof
 on:
   push:
     branches: [codex/204482-prefix-proof]
+  workflow_dispatch:
 permissions: {}
 jobs:
   replay:
+    if: github.ref == 'refs/heads/codex/204482-prefix-proof'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
