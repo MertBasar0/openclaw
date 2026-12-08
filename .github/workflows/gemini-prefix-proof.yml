@@ -1,0 +1,54 @@
+name: Gemini prefix proof
+on:
+  push:
+    branches: [codex/204482-prefix-proof]
+permissions: {}
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch the public proof harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/prefix-harness" "$RUNNER_TEMP/prefix-build" "$RUNNER_TEMP/prefix-output"
+          git -C "$RUNNER_TEMP/prefix-harness" init -q
+          git -C "$RUNNER_TEMP/prefix-harness" fetch --depth=1 --no-tags \
+            https://github.com/MertBasar0/openclaw.git "$GITHUB_SHA"
+          git -C "$RUNNER_TEMP/prefix-harness" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/prefix-harness" rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Build the published stable release and exact PR integration commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,src=$RUNNER_TEMP/prefix-build,dst=/work" \
+            --mount "type=bind,src=$RUNNER_TEMP/prefix-harness,dst=/harness,readonly" \
+            --workdir /work --env HOME=/work/home --env CI=1 \
+            node:24.22.1-trixie bash /harness/build-proof.sh
+      - name: Resume the same stable session with both Gateways
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,src=$RUNNER_TEMP/prefix-build,dst=/work,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/prefix-harness,dst=/harness,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/prefix-output,dst=/proof" \
+            --workdir /proof node:24.22.1-trixie \
+            node /harness/prefix-proof.mjs /proof/run /work/stable/node_modules/openclaw/openclaw.mjs /work/candidate/dist/index.js
+      - name: Record source versions
+        shell: bash
+        run: |
+          cp "$RUNNER_TEMP/prefix-build/versions.txt" "$RUNNER_TEMP/prefix-output/versions.txt"
+      - name: Upload receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gemini-prefix-proof
+          path: |
+            ${{ runner.temp }}/prefix-output/versions.txt
+            ${{ runner.temp }}/prefix-output/run/result.json
+          if-no-files-found: error
+          retention-days: 7
