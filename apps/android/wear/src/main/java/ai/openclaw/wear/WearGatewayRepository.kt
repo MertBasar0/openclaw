@@ -159,6 +159,8 @@ internal data class WearTranscript(
   val phoneNodeId: String,
   val eventStreamId: String? = null,
   val completedRunId: String? = null,
+  val abortedRunId: String? = null,
+  val failedRunId: String? = null,
 )
 
 internal data class WearChatEvent(
@@ -170,6 +172,7 @@ internal data class WearChatEvent(
   val streamText: String?,
   val streamTextComplete: Boolean,
   val message: WearChatMessage?,
+  val gatewayRoute: String? = null,
 )
 
 internal data class WearSendAttempt(
@@ -497,6 +500,8 @@ internal class WearGatewayRepository(
       activeRunId = inFlight?.string("runId"),
       activeText = inFlight?.string("text"),
       completedRunId = result.string("completedRunId"),
+      abortedRunId = result.string("abortedRunId"),
+      failedRunId = result.string("failedRunId"),
       selectedModelRef = result.string("selectedModelRef"),
       eventStreamId = response.eventStreamId,
       eventSequence = response.eventSequence,
@@ -598,6 +603,7 @@ internal fun parseWearChatEvent(payload: JsonElement?): WearChatEvent? {
     streamText = source.string("streamText"),
     streamTextComplete = source.boolean("streamTextComplete") ?: false,
     message = parseChatMessage(source["message"]),
+    gatewayRoute = source.string("gatewayRoute"),
   )
 }
 

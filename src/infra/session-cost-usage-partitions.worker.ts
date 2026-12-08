@@ -19,7 +19,12 @@ import {
   iterateSqliteQuerySync,
   sqliteStringSet,
 } from "./kysely-sync.js";
-import { boundedUsageCacheColumn, usageCacheJsonText } from "./session-cost-usage-expressions.js";
+import {
+  boundedUsageCacheColumn,
+  boundedUsagePayload,
+  USAGE_CACHE_READ_BYTES,
+  usageCacheJsonText,
+} from "./session-cost-usage-expressions.js";
 import {
   USAGE_COST_PARTITION_SCOPE,
   readUsageCostPartitionKey,
@@ -207,18 +212,19 @@ export function writeSessionUsageRowsInDatabase(
       db,
       kysely
         .selectFrom("session_usage_sources")
-        .select(["applied_seq", "checkpoint_generation", "pricing_fingerprint"])
+        .select(["applied_seq", "checkpoint_generation", "pricing_fingerprint", "rollup_facts"])
         .where("rollup_key", "=", write.rollupId),
     ).rows[0];
     // Transcript appends keep these rows current past this refresh's checkpoint
     // (`applyTranscriptEventUsageInTransaction`); the scanner replaces them only once that
-    // chain breaks: a rewrite, an older build's append, or a change of prices.
+    // chain breaks: a rewrite, an older build's append, a change of prices or of counting rules.
     const ownedAppliedSeq =
       stored?.applied_seq != null &&
       factColumns.applied_seq !== null &&
       stored.applied_seq >= factColumns.applied_seq &&
       stored.checkpoint_generation === factColumns.checkpoint_generation &&
-      stored.pricing_fingerprint === write.pricingFingerprint
+      stored.pricing_fingerprint === write.pricingFingerprint &&
+      USAGE_COST_ROLLUP_FACTS_PREFIXES.some((prefix) => stored.rollup_facts?.startsWith(prefix))
         ? stored.applied_seq
         : undefined;
     if (ownedAppliedSeq !== undefined) {
@@ -540,18 +546,6 @@ export function readSessionUsageGroupedRowsInDatabase(
   };
 }
 
-/** Every source id that has report rows. */
-export function readSessionUsageSourceIdsInDatabase(db: EngineConnection): number[] {
-  return hasSessionUsageTables(db)
-    ? executeSqliteQuerySync(
-        db,
-        getNodeSqliteKysely<UsageTablesDatabase>(db)
-          .selectFrom("session_usage_sources")
-          .select("source_id"),
-      ).rows.map((row) => row.source_id)
-    : [];
-}
-
 /**
  * Every source's report-row id, rollup update and stored rollup facts (`null` until the
  * source's next write under this build). One read per report; readers match the rollup row.
@@ -831,41 +825,50 @@ export function readSessionCostUsageRollupWithPartitionsInDatabase(
   key: string,
 ): { blob: Uint8Array | null; partitions: UsageCostPartition[] } | undefined {
   assertUsagePartitionWorker();
-  const rows = executeSqliteQuerySync(
-    db,
-    getNodeSqliteKysely<CacheDatabase>(db)
-      .selectFrom("cache_entries")
-      .select(["scope", "key", "value_json", "blob"])
-      .where((eb) =>
-        eb.or([
-          eb.and([eb("scope", "=", USAGE_COST_ROLLUP_SCOPE), eb("key", "=", key)]),
-          eb.and([
-            eb("scope", "=", USAGE_COST_PARTITION_SCOPE),
-            eb("key", ">=", usageCostPartitionKey(key, "")),
-            eb("key", "<=", usageCostPartitionKey(key, "\uffff")),
-          ]),
+  const query = getNodeSqliteKysely<CacheDatabase>(db)
+    .selectFrom("cache_entries")
+    .select(["scope", "key"])
+    .select((eb) => {
+      const header = eb.fn<number>("octet_length", ["value_json"]);
+      const body = eb.fn<number>("length", ["blob"]);
+      return [
+        boundedUsagePayload(eb.ref("value_json"), header).as("value_json"),
+        boundedUsagePayload(eb.ref("blob"), body).as("blob"),
+        header.as("header_bytes"),
+        body.as("body_bytes"),
+      ];
+    })
+    .where((eb) =>
+      eb.or([
+        eb.and([eb("scope", "=", USAGE_COST_ROLLUP_SCOPE), eb("key", "=", key)]),
+        eb.and([
+          eb("scope", "=", USAGE_COST_PARTITION_SCOPE),
+          eb("key", ">=", usageCostPartitionKey(key, "")),
+          eb("key", "<=", usageCostPartitionKey(key, "\uffff")),
         ]),
-      )
-      .orderBy("key", "asc"),
-  ).rows;
-  const body = rows.find((row) => row.scope === USAGE_COST_ROLLUP_SCOPE);
-  if (!body) {
-    return undefined;
+      ]),
+    )
+    .orderBy("key", "asc");
+  const partitions: UsageCostPartition[] = [];
+  let blob: Uint8Array | null | undefined;
+  let bytes = 0;
+  for (const row of iterateSqliteQuerySync(db, query)) {
+    bytes += 2 * (row.header_bytes ?? 0) + (row.body_bytes ?? 0);
+    if (bytes > USAGE_CACHE_READ_BYTES) {
+      // The refresh can scan the source without loading the old checkpoint.
+      return undefined;
+    }
+    if (row.scope === USAGE_COST_ROLLUP_SCOPE) {
+      blob = row.blob;
+    } else if (row.value_json !== null && row.blob !== null) {
+      partitions.push({
+        date: readUsageCostPartitionKey(row.key).date,
+        valueJson: row.value_json,
+        blob: row.blob,
+      });
+    }
   }
-  return {
-    blob: body.blob,
-    partitions: rows.flatMap((row) =>
-      row.scope === USAGE_COST_PARTITION_SCOPE && row.value_json !== null && row.blob !== null
-        ? [
-            {
-              date: readUsageCostPartitionKey(row.key).date,
-              valueJson: row.value_json,
-              blob: row.blob,
-            },
-          ]
-        : [],
-    ),
-  };
+  return blob === undefined ? undefined : { blob, partitions };
 }
 
 export function pruneSessionCostUsagePartitionsInDatabase(
@@ -894,7 +897,11 @@ export function pruneSessionCostUsagePartitionsInDatabase(
           .where("key", ">=", usageCostPartitionKey(row.key, ""))
           .where("key", "<=", usageCostPartitionKey(row.key, "\uffff")),
       );
-      deleteSessionUsageSourcesInDatabase(db, [row.key]);
+      // A SQLite transcript's report rows outlive it: a deleted session keeps its spend and
+      // facts in the totals. Rows of transcript files go with their rescan cache.
+      if (!parseSqliteSessionFileMarker(row.key)) {
+        deleteSessionUsageSourcesInDatabase(db, [row.key]);
+      }
     }
   }
 }
